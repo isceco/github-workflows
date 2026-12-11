@@ -1,14 +1,19 @@
-name: Dependabot GitHub Actions Patch Auto-Merge
+
+name: Dependabot GitHub Actions Patch Direct Merge
 
 on:
-#  schedule:
-#    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       apply:
-        description: 'Enable auto-merge (false = dry-run)'
+        description: "Perform direct merge (false = dry-run)"
         type: boolean
         default: false
+
+      pr_number:
+        description: "PR number (required for apply mode)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -19,28 +24,53 @@ concurrency:
 
 jobs:
   automerge:
-    # Scheduled runs remain dry-run until rollout explicitly changes this policy.
+    if: github.ref == 'refs/heads/main'
+
     runs-on: codebuild-github-isceco-runner-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
+
+    timeout-minutes: 10
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Get GitHub App Token
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Generate GitHub App token
         id: app_token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }} # to include all existing and newly created repositories automatically.
-          # no repositories input: token covers all repositories in App installation.
-      - name: Check organization Dependabot pull requests
+          app-id: ${{ vars.DEPENDABOT_AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: terraform-aws-sns-module
+
+      - name: Evaluate Dependabot pull requests
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          ORG: ${{ github.repository_owner }}
-          APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.apply }}
-          # APPLY: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.apply) }}
+          APPLY: ${{ inputs.apply }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
-          if [ "$APPLY" = 'true' ]; then
-            python3 .github/scripts/dependabot_automerge.py --org "$ORG" --apply
-          else
-            python3 .github/scripts/dependabot_automerge.py --org "$ORG"
+
+          args=()
+
+          if [ -n "$PR_NUMBER" ]; then
+            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "::error::Invalid PR number"
+              exit 1
+            fi
+
+            args+=(--pr "$PR_NUMBER")
           fi
+
+          if [ "$APPLY" = "true" ]; then
+            if [ -z "$PR_NUMBER" ]; then
+              echo "::error::PR number is required in apply mode"
+              exit 1
+            fi
+
+            args+=(--apply)
+          fi
+
+          python3 .github/scripts/dependabot_automerge.py "${args[@]}"
