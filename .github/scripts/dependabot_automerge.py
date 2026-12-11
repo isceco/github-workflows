@@ -1,4 +1,4 @@
-"""SNS-only direct merge pilot; dry-run by default."""
+"""Controlled multi-repository direct merge pilot."""
 import argparse
 import json
 import os
@@ -109,26 +109,32 @@ PREVIEW = 'publish_pr_preview / Package and Publish'
 SKIPPABLE = {'validate / terraform-execution', 'validate / terraform-docs',
              'terraform_module_release', 'backfill_oci_artifact', 'publish_oci_artifact'}
 
-def check_results(checks, statuses):
+def check_results(checks, statuses, allow_preview_failure=False):
+    problems = []
     seen = {}
     for c in checks:
         name = c['name']
-        if name in seen or c.get('status') != 'completed':
-            return False
+        if name in seen:
+            problems.append(f'duplicate check: {name}')
         seen[name] = c.get('conclusion')
-    if not (REQUIRED | SKIPPABLE | {PREVIEW}) <= seen.keys():
-        return False
+        if c.get('status') != 'completed':
+            problems.append(f'{name}: {c.get("status")}')
+    for name in sorted((REQUIRED | SKIPPABLE | {PREVIEW}) - seen.keys()):
+        problems.append(f'missing check: {name}')
     for name, result in seen.items():
         if result == 'success':
             continue
-        if name == PREVIEW and result == 'failure':
+        if name == PREVIEW and result == 'failure' and allow_preview_failure:
             continue
         if name in SKIPPABLE and result == 'skipped':
             continue
-        return False
-    return all(s.get('state') == 'success' for s in statuses)
+        problems.append(f'{name}: {result}')
+    for s in statuses:
+        if s.get('state') != 'success':
+            problems.append(f'commit status {s.get("context")}: {s.get("state")}')
+    return problems
 
-def view(api, number):
+def view(api, target, number):
     query = """query($owner: String!, $repo: String!, $number: Int!) {
       repository(owner: $owner, name: $repo) {
         pullRequest(number: $number) {
@@ -136,7 +142,7 @@ def view(api, number):
         }
       }
     }"""
-    owner, repo = TARGET.split('/')
+    owner, repo = target.split('/')
     for attempt in range(5):
         result = api.request('/graphql', 'POST', {
             'query': query, 'variables': {'owner': owner, 'repo': repo, 'number': number}})
@@ -149,12 +155,12 @@ def view(api, number):
             time.sleep(3)
     return v
 
-def evaluate(api, number):
-    path = f'/repos/{TARGET}/pulls/{number}'
+def evaluate(api, target, branch, number, allow_preview_failure=False):
+    path = f'/repos/{target}/pulls/{number}'
     pr = api.get(path)
     sha = pr['head']['sha']
     if (pr['state'] != 'open' or pr['draft'] or pr['user']['login'] != 'dependabot[bot]'
-        or (pr['head'].get('repo') or {}).get('full_name') != TARGET or pr['base']['ref'] != 'main'
+        or (pr['head'].get('repo') or {}).get('full_name') != target or pr['base']['ref'] != branch
         or not pr['head']['ref'].startswith('dependabot/github_actions/')):
         return None, 'PR identity or target not eligible'
     files = list(api.pages(path + '/files'))
@@ -164,16 +170,17 @@ def evaluate(api, number):
         lines = f['patch'].splitlines()
         if sum(l.startswith('+') for l in lines) != f['additions'] or sum(l.startswith('-') for l in lines) != f['deletions']:
             return None, 'incomplete diff'
-    checks = list(api.pages(f'/repos/{TARGET}/commits/{sha}/check-runs?filter=latest', 'check_runs'))
-    statuses = list(api.pages(f'/repos/{TARGET}/commits/{sha}/statuses'))
+    checks = list(api.pages(f'/repos/{target}/commits/{sha}/check-runs?filter=latest', 'check_runs'))
+    statuses = list(api.pages(f'/repos/{target}/commits/{sha}/statuses'))
     # REST statuses can include historical entries; keep newest per context.
     latest = {}
     for s in statuses:
         latest.setdefault(s['context'], s)
-    if not check_results(checks, latest.values()):
-        return None, 'missing, pending, duplicate or unacceptable checks'
-    v = view(api, number)
-    if (v['headRefOid'] != sha or v['state'] != 'OPEN' or v['isDraft'] or v['baseRefName'] != 'main'
+    problems = check_results(checks, latest.values(), allow_preview_failure)
+    if problems:
+        return None, '; '.join(problems)
+    v = view(api, target, number)
+    if (v['headRefOid'] != sha or v['state'] != 'OPEN' or v['isDraft'] or v['baseRefName'] != branch
         or v['mergeable'] != 'MERGEABLE' or v['mergeStateStatus'] not in {'CLEAN', 'UNSTABLE'}
         or v['reviewDecision'] not in {None, '', 'APPROVED'}):
         return None, 'mergeability, review or head changed'
@@ -181,49 +188,92 @@ def evaluate(api, number):
     if (fresh['head']['sha'] != sha or fresh['base']['sha'] != pr['base']['sha']
             or fresh['state'] != 'open' or fresh['draft']):
         return None, 'PR or base changed during evaluation'
-    return (sha, pr['base']['sha']), 'eligible under SNS pilot policy'
+    return (sha, pr['base']['sha']), 'eligible under provisional validation policy' + (' (preview failure exception)' if any(c['name'] == PREVIEW and c.get('conclusion') == 'failure' for c in checks) else '')
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='Controlled Dependabot direct merge pilot')
     parser.add_argument('--org', default='isceco', choices=['isceco'])
-    parser.add_argument('--repo', default='terraform-aws-sns-module', choices=['terraform-aws-sns-module'])
-    parser.add_argument('--pr', type=int, choices=[5, 7])
-    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--repo', help='Optional exact repository name')
+    parser.add_argument('--simulate-preview-exception', action='store_true', help='Dry-run only: simulate accepting the exact preview failure across scoped repositories')
+    parser.add_argument('--pr', type=int, help='Exact PR number; requires --repo')
+    parser.add_argument('--apply', action='store_true', help='Merge one explicitly selected PR')
+    parser.add_argument('--allow-preview-failure', action='store_true', help='Explicitly authorize the preview exception for the selected repository and PR')
     args = parser.parse_args()
-    if args.apply and args.pr is None:
-        parser.error('--apply requires --pr 5 or --pr 7')
+    if args.pr is not None and (not args.repo or args.pr < 1):
+        parser.error('--pr requires --repo and a positive number')
+    if args.apply and (not args.repo or args.pr is None):
+        parser.error('--apply requires --repo and --pr; batch merging disabled')
+    if args.apply and args.simulate_preview_exception:
+        parser.error('Simulation cannot be combined with apply')
+    if args.allow_preview_failure and (not args.apply or not args.repo or args.pr is None):
+        parser.error('--allow-preview-failure requires explicit single-PR apply')
+    print(f'POLICY mode={"apply" if args.apply else "dry-run"} simulate_preview_exception={args.simulate_preview_exception} allow_preview_failure={args.allow_preview_failure}')
     token = os.environ.get('GH_TOKEN')
     if not token:
         parser.error('GH_TOKEN missing')
     api = API(token)
-    repo = api.get('/repos/' + TARGET)
-    if repo.get('archived') or repo.get('disabled') or repo.get('default_branch') != 'main' or not repo.get('allow_squash_merge'):
-        raise RuntimeError('Squash merge unavailable')
-    eligible = 0
-    candidates = [p['number'] for p in api.pages(f'/repos/{TARGET}/pulls?state=open')
-                  if p['user']['login'] == 'dependabot[bot]' and p['number'] in {5, 7}
-                  and (args.pr is None or p['number'] == args.pr)]
-    if args.apply and not candidates:
-        raise RuntimeError('Selected PR is not an open pilot candidate')
-    for number in candidates:
-        sha, reason = evaluate(api, number)
-        print(f'{TARGET}#{number}: {reason}', flush=True)
-        if not sha:
-            if args.apply:
-                raise SystemExit(1)
+    repos = list(api.pages('/installation/repositories', 'repositories'))
+    scanned = candidates = eligible = errors = merged = 0
+    for item in repos:
+        target = item['full_name']
+        if (item['owner']['login'].lower() != args.org.lower()
+                or not item['private'] or item.get('archived') or item.get('disabled')
+                or not item['name'].startswith('terraform-aws-')
+                or (args.repo and item['name'] != args.repo)):
+            print(f'SKIP REPO {target}: outside scope')
             continue
-        eligible += 1
-        if args.apply:
-            # Recheck immediately before the write; GitHub also verifies the head SHA.
-            if evaluate(api, number)[0] != sha:
-                raise RuntimeError('Eligibility changed')
-            result = api.request(f'/repos/{TARGET}/pulls/{number}/merge', 'PUT', {'sha': sha[0], 'merge_method': 'squash'})
-            if result.get('merged') is not True:
-                raise RuntimeError('Merge not confirmed')
-            print('MERGED', result.get('sha'))
-        else:
-            print('DRY-RUN: would merge', sha[0])
-    print(f'SUMMARY candidates={len(candidates)} eligible={eligible} mode={"apply" if args.apply else "dry-run"}')
+        try:
+            repo = api.get('/repos/' + target)
+            if repo.get('archived') or repo.get('disabled') or not repo.get('allow_squash_merge'):
+                print(f'SKIP REPO {target}: inactive or squash unavailable')
+                continue
+            repo_candidates = repo_eligible = repo_errors = 0
+            scanned += 1
+            print(f'SCAN {target}')
+            for pr in api.pages(f'/repos/{target}/pulls?state=open'):
+                if pr['user']['login'] != 'dependabot[bot]':
+                    continue
+                if args.pr is not None and pr['number'] != args.pr:
+                    continue
+                candidates += 1
+                repo_candidates += 1
+                number = pr['number']
+                try:
+                    sha, reason = evaluate(api, target, repo['default_branch'], number, args.simulate_preview_exception or args.allow_preview_failure or (not args.apply and target == TARGET))
+                    print(f'{target}#{number}: {reason}', flush=True)
+                    if sha:
+                        eligible += 1
+                        repo_eligible += 1
+                        if not args.apply:
+                            print('DRY-RUN: would merge', sha[0])
+                        else:
+                            # Repeat all checks immediately before the write.
+                            verified, why = evaluate(api, target, repo['default_branch'], number, args.allow_preview_failure)
+                            if verified != sha:
+                                raise RuntimeError('Fresh validation changed: ' + why)
+                            # GitHub enforces the head SHA, but has no atomic base SHA guard.
+                            path = f'/repos/{target}/pulls/{number}'
+                            fresh = api.get(path)
+                            if (fresh['head']['sha'], fresh['base']['sha']) != verified:
+                                raise RuntimeError('Head or base changed before merge')
+                            result = api.request(path + '/merge', 'PUT', {'sha': verified[0], 'merge_method': 'squash'})
+                            if result.get('merged') is not True or not result.get('sha'):
+                                raise RuntimeError('Merge not confirmed by API')
+                            merged += 1
+                            confirmed = api.get(path)
+                            if not confirmed.get('merged') or confirmed.get('merge_commit_sha') != result['sha']:
+                                raise RuntimeError('Merge returned success but independent verification failed; inspect manually')
+                            print('MERGED', result['sha'])
+                except Exception as exc:
+                    errors += 1
+                    repo_errors += 1
+                    print(f'ERROR {target}#{number}: {type(exc).__name__}: {exc}', file=sys.stderr)
+            print(f'REPO SUMMARY {target}: candidates={repo_candidates} eligible={repo_eligible} rejected={repo_candidates-repo_eligible-repo_errors} errors={repo_errors}')
+        except Exception as exc:
+            errors += 1
+            print(f'ERROR {target}: {type(exc).__name__}: {exc}', file=sys.stderr)
+    print(f'SUMMARY accessible={len(repos)} scanned={scanned} candidates={candidates} eligible={eligible} errors={errors} merged={merged} mode={"apply" if args.apply else "dry-run"}')
+    return 1 if errors or (args.apply and merged != 1) else 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
