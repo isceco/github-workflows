@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.19.0](https://github.com/isceco/github-workflows/compare/v1.18.1...v1.19.0) (2026-12-11)
+
+
+### Features
+
+* add centralized Dependabot patch auto-merge ([#52](https://github.com/isceco/github-workflows/issues/52)) ([c96febc](https://github.com/isceco/github-workflows/commit/c96febcfe6e67f6ea7d209de60b061f886721bb8))
+
+
+### Bug Fixes
+
+* support centralized Dependabot direct merge ([#59](https://github.com/isceco/github-workflows/issues/59)) ([fb57ec7](https://github.com/isceco/github-workflows/commit/fb57ec7478012f40be9b061dd58c34f9842625b8))
+* support controlled multi-repository Dependabot merging ([#60](https://github.com/isceco/github-workflows/issues/60)) ([708de7c](https://github.com/isceco/github-workflows/commit/708de7cbaa13dc9bd8a6b06e9bba4038ef1a682f))
+
 ## [1.18.1](https://github.com/isceco/github-workflows/compare/v1.18.0...v1.18.1) (2026-10-01)
 
 
