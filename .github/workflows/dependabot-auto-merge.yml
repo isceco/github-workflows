@@ -64,7 +64,7 @@ jobs:
             echo 'allow_preview_failure requires apply mode'; exit 1
           fi
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Generate GitHub App token
