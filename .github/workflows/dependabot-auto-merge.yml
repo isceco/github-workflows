@@ -1,19 +1,28 @@
-
 name: Dependabot GitHub Actions Patch Direct Merge
 
 on:
   workflow_dispatch:
     inputs:
-      apply:
-        description: "Perform direct merge (false = dry-run)"
+      repository:
+        description: 'Exact repository name (optional for dry-run)'
+        type: string
+        default: ''
+      pr_number:
+        description: 'PR number (requires repository)'
+        type: string
+        default: ''
+      simulate_preview_exception:
+        description: 'Dry-run only: simulate accepting preview publishing failure'
         type: boolean
         default: false
-
-      pr_number:
-        description: "PR number (required for apply mode)"
-        type: string
-        required: false
-        default: ""
+      apply:
+        description: 'Merge one selected PR (requires administrative enablement)'
+        type: boolean
+        default: false
+      allow_preview_failure:
+        description: 'Apply only: accept approved preview publishing failure exception'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,17 +34,39 @@ concurrency:
 jobs:
   automerge:
     if: github.ref == 'refs/heads/main'
-
     runs-on: codebuild-github-isceco-runner-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
-
-    timeout-minutes: 10
-
+    timeout-minutes: 30
     steps:
+      - name: Validate execution inputs
+        shell: bash
+        env:
+          TARGET_REPO: ${{ inputs.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          APPLY: ${{ inputs.apply }}
+          SIMULATE: ${{ inputs.simulate_preview_exception }}
+          ALLOW_FAILURE: ${{ inputs.allow_preview_failure }}
+          APPLY_ENABLED: ${{ vars.DEPENDABOT_AUTOMERGE_APPLY_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TARGET_REPO" && ! "$TARGET_REPO" =~ ^terraform-aws-[a-zA-Z0-9_.-]+$ ]]; then
+            echo 'Invalid repository name'; exit 1
+          fi
+          if [[ -n "$PR_NUMBER" ]]; then
+            if [[ -z "$TARGET_REPO" || ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo 'PR selection requires repository and positive PR number'; exit 1
+            fi
+          fi
+          if [[ "$APPLY" == true ]]; then
+            if [[ "$APPLY_ENABLED" != true || -z "$TARGET_REPO" || -z "$PR_NUMBER" || "$SIMULATE" == true ]]; then
+              echo 'Apply locked or invalid apply inputs'; exit 1
+            fi
+          elif [[ "$ALLOW_FAILURE" == true ]]; then
+            echo 'allow_preview_failure requires apply mode'; exit 1
+          fi
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - name: Generate GitHub App token
         id: app_token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
@@ -43,34 +74,26 @@ jobs:
           app-id: ${{ vars.DEPENDABOT_AUTOMERGE_APP_ID }}
           private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: terraform-aws-sns-module
-
+          permission-contents: ${{ inputs.apply && 'write' || 'read' }}
+          permission-workflows: ${{ inputs.apply && 'write' || '' }}
+          permission-pull-requests: read
+          permission-checks: read
+          permission-statuses: read
       - name: Evaluate Dependabot pull requests
+        shell: bash
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          APPLY: ${{ inputs.apply }}
+          TARGET_REPO: ${{ inputs.repository }}
           PR_NUMBER: ${{ inputs.pr_number }}
+          APPLY: ${{ inputs.apply }}
+          SIMULATE: ${{ inputs.simulate_preview_exception }}
+          ALLOW_FAILURE: ${{ inputs.allow_preview_failure }}
         run: |
           set -euo pipefail
-
           args=()
-
-          if [ -n "$PR_NUMBER" ]; then
-            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-              echo "::error::Invalid PR number"
-              exit 1
-            fi
-
-            args+=(--pr "$PR_NUMBER")
-          fi
-
-          if [ "$APPLY" = "true" ]; then
-            if [ -z "$PR_NUMBER" ]; then
-              echo "::error::PR number is required in apply mode"
-              exit 1
-            fi
-
-            args+=(--apply)
-          fi
-
+          if [[ -n "$TARGET_REPO" ]]; then args+=(--repo "$TARGET_REPO"); fi
+          if [[ -n "$PR_NUMBER" ]]; then args+=(--pr "$PR_NUMBER"); fi
+          if [[ "$SIMULATE" == true ]]; then args+=(--simulate-preview-exception); fi
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          if [[ "$ALLOW_FAILURE" == true ]]; then args+=(--allow-preview-failure); fi
           python3 .github/scripts/dependabot_automerge.py "${args[@]}"
