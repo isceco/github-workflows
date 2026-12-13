@@ -4,25 +4,24 @@ on:
   workflow_dispatch:
     inputs:
       repository:
-        description: 'Exact repository name (optional for dry-run)'
+        description: 'Optional exact Terraform repository name; empty = all scoped repositories'
         type: string
         default: ''
       pr_number:
-        description: 'PR number (requires repository)'
+        description: 'Optional PR number; requires repository'
         type: string
         default: ''
-      simulate_preview_exception:
-        description: 'Dry-run only: simulate accepting preview publishing failure'
-        type: boolean
-        default: false
       apply:
-        description: 'Merge one selected PR (requires administrative enablement)'
+        description: 'Perform actual merges (unchecked = dry-run)'
         type: boolean
         default: false
-      allow_preview_failure:
-        description: 'Apply only: accept approved preview publishing failure exception'
+      strict_preview:
+        description: 'Reject preview publishing failures instead of accepting the configured exception'
         type: boolean
         default: false
+  # Uncomment both lines after platform approval. Monthly, first day, 03:17 UTC.
+  # schedule:
+  #   - cron: '17 3 1 * *'
 
 permissions:
   contents: read
@@ -33,67 +32,41 @@ concurrency:
 
 jobs:
   automerge:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.ref == 'refs/heads/feat/dependabot-production-automation' &&
+       github.event_name == 'workflow_dispatch' && inputs.apply == false)
     runs-on: codebuild-github-isceco-runner-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
-    timeout-minutes: 30
+    timeout-minutes: 330
     steps:
-      - name: Validate execution inputs
+      - name: Verify apply authorization
         shell: bash
         env:
-          TARGET_REPO: ${{ inputs.repository }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-          APPLY: ${{ inputs.apply }}
-          SIMULATE: ${{ inputs.simulate_preview_exception }}
-          ALLOW_FAILURE: ${{ inputs.allow_preview_failure }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
           APPLY_ENABLED: ${{ vars.DEPENDABOT_AUTOMERGE_APPLY_ENABLED }}
         run: |
-          set -euo pipefail
-          if [[ -n "$TARGET_REPO" && ! "$TARGET_REPO" =~ ^terraform-aws-[a-zA-Z0-9_.-]+$ ]]; then
-            echo 'Invalid repository name'; exit 1
+          if [[ "$APPLY" == true && "$APPLY_ENABLED" != true ]]; then
+            echo 'Actual merging is disabled pending approval.'
+            exit 1
           fi
-          if [[ -n "$PR_NUMBER" ]]; then
-            if [[ -z "$TARGET_REPO" || ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-              echo 'PR selection requires repository and positive PR number'; exit 1
-            fi
-          fi
-          if [[ "$APPLY" == true ]]; then
-            if [[ "$APPLY_ENABLED" != true || -z "$TARGET_REPO" || -z "$PR_NUMBER" || "$SIMULATE" == true ]]; then
-              echo 'Apply locked or invalid apply inputs'; exit 1
-            fi
-          elif [[ "$ALLOW_FAILURE" == true ]]; then
-            echo 'allow_preview_failure requires apply mode'; exit 1
-          fi
-      - name: Checkout
+      - name: Checkout trusted workflow code
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Generate GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        with:
-          app-id: ${{ vars.DEPENDABOT_AUTOMERGE_APP_ID }}
-          private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          permission-contents: ${{ inputs.apply && 'write' || 'read' }}
-          permission-workflows: ${{ inputs.apply && 'write' || '' }}
-          permission-pull-requests: read
-          permission-checks: read
-          permission-statuses: read
-      - name: Evaluate Dependabot pull requests
+      - name: Evaluate and process Dependabot pull requests
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          APP_ID: ${{ vars.DEPENDABOT_AUTOMERGE_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.DEPENDABOT_AUTOMERGE_APP_PRIVATE_KEY }}
           TARGET_REPO: ${{ inputs.repository }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          APPLY: ${{ inputs.apply }}
-          SIMULATE: ${{ inputs.simulate_preview_exception }}
-          ALLOW_FAILURE: ${{ inputs.allow_preview_failure }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+          STRICT_PREVIEW: ${{ inputs.strict_preview }}
         run: |
           set -euo pipefail
           args=()
           if [[ -n "$TARGET_REPO" ]]; then args+=(--repo "$TARGET_REPO"); fi
           if [[ -n "$PR_NUMBER" ]]; then args+=(--pr "$PR_NUMBER"); fi
-          if [[ "$SIMULATE" == true ]]; then args+=(--simulate-preview-exception); fi
           if [[ "$APPLY" == true ]]; then args+=(--apply); fi
-          if [[ "$ALLOW_FAILURE" == true ]]; then args+=(--allow-preview-failure); fi
+          if [[ "$STRICT_PREVIEW" == true ]]; then args+=(--strict-preview); fi
           python3 .github/scripts/dependabot_automerge.py "${args[@]}"
