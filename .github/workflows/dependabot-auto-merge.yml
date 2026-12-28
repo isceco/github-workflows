@@ -35,7 +35,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' ||
       (github.ref == 'refs/heads/feat/dependabot-production-automation' &&
-       github.event_name == 'workflow_dispatch' && inputs.apply == false)
+       github.event_name == 'workflow_dispatch')
     runs-on: codebuild-github-isceco-runner-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
     timeout-minutes: 330
     steps:
