@@ -19,9 +19,8 @@ on:
         description: 'Reject preview publishing failures instead of accepting the configured exception'
         type: boolean
         default: false
-  # Uncomment both lines after platform approval. Monthly, first day, 03:17 UTC.
-  # schedule:
-  #   - cron: '17 3 1 * *'
+  schedule:
+    - cron: '17 3 1 * *'
 
 permissions:
   contents: read
