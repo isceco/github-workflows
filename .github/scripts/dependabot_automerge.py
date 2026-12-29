@@ -16,7 +16,13 @@ SEMVER = re.compile(r'^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 REF = re.compile(r'^(?P<indent>\s*(?:-\s*)?uses:\s*)(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml)?|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@(?P<version>v?\d+\.\d+\.\d+)(?P<tail>\s*(?:#.*)?)$')
 # Only simple, explicit SemVer tags are auto-merged. SHA pins are deliberately excluded.
 HUNK = re.compile(r'^@@ ', re.MULTILINE)
-
+REQUIRED = {'validate / workflow-summary', 'validate / terraform-security',
+            'validate / terraform-test', 'validate / terraform-lint',
+            'validate / terraform-fmt',
+            'conventional_pull_request / Conventional Pull Request'}
+PREVIEW = 'publish_pr_preview / Package and Publish'
+SKIPPABLE = {'validate / terraform-execution', 'validate / terraform-docs',
+             'terraform_module_release', 'backfill_oci_artifact', 'publish_oci_artifact'}
 
 def patch_only(patch):
     """Only changed `uses:` references; no other lines or file changes."""
@@ -154,17 +160,6 @@ class API:
                 break
             page += 1
 
-
-
-
-TARGET = 'isceco/terraform-aws-sns-module'
-REQUIRED = {'validate / workflow-summary', 'validate / terraform-security',
-            'validate / terraform-test', 'validate / terraform-lint',
-            'validate / terraform-fmt',
-            'conventional_pull_request / Conventional Pull Request'}
-PREVIEW = 'publish_pr_preview / Package and Publish'
-SKIPPABLE = {'validate / terraform-execution', 'validate / terraform-docs',
-             'terraform_module_release', 'backfill_oci_artifact', 'publish_oci_artifact'}
 
 def check_results(checks, statuses, allow_preview_failure=False):
     problems = []
